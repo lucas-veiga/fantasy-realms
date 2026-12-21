@@ -1,5 +1,7 @@
 var APP_PREFIX = 'fantasy-realms-';
-var VERSION = '1.0.60-fork.1';
+// Bump VERSION when the URLS list changes. Updates to the files themselves no
+// longer depend on it: they are fetched from the network first (see below).
+var VERSION = '1.0.60-fork.2';
 var CACHE_NAME = APP_PREFIX + VERSION;
 var URLS = [
   '/',
@@ -67,43 +69,66 @@ var URLS = [
   'icons/ms-icon-70x70.png'
 ];
 
+// Network first, cache as fallback: online, the app always gets the deployed
+// files; offline, the last copy seen. Each successful response refreshes the
+// cache, so the offline copy follows the site without a VERSION bump.
+// cache: 'no-cache' makes the browser revalidate with the server (a cheap 304)
+// instead of trusting its HTTP cache, which the CDN tells to keep files for hours.
+var NETWORK_TIMEOUT_MS = 4000;
+
 self.addEventListener('fetch', function (e) {
-  // console.log('fetch request: ' + e.request.url);
-  e.respondWith(
-    caches.match(e.request).then(function (request) {
-      if (request) {
-        // console.log('responding with cache: ' + e.request.url);
-        return request;
-      } else {
-        // console.log('file is not cached, fetching: ' + e.request.url);
-        return fetch(e.request);
-      }
-    })
-  );
+  var request = e.request;
+  if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) return;
+  e.respondWith(networkFirst(request, e));
 });
+
+function networkFirst(request, event) {
+  var isPage = request.mode === 'navigate';
+  var network = fetch(request, { cache: 'no-cache' }).then(function (response) {
+    if (!response.ok || response.type !== 'basic') return response;
+    var copy = response.clone();
+    event.waitUntil(caches.open(CACHE_NAME).then(function (cache) { return cache.put(request, copy); }));
+    return revalidateLater(response);
+  });
+  var timeout = new Promise(function (resolve) { setTimeout(resolve, NETWORK_TIMEOUT_MS); });
+  return Promise.race([network.catch(function () {}), timeout]).then(function (response) {
+    if (response) return response;
+    // Network failed or is slow: use the cached copy, else keep waiting on the network.
+    return caches.match(request, { ignoreSearch: isPage }).then(function (cached) {
+      return cached || (isPage && caches.match('index.html')) || network;
+    });
+  });
+}
+
+// The page keeps the response headers, and the CDN's "max-age" would let the
+// browser reuse its in-memory copy on the next load without asking the service
+// worker again. Hand the page a copy marked no-cache instead.
+function revalidateLater(response) {
+  var headers = new Headers(response.headers);
+  headers.set('Cache-Control', 'no-cache');
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers: headers });
+}
 
 self.addEventListener('install', function (e) {
   e.waitUntil(
     caches.open(CACHE_NAME).then(function (cache) {
-      console.log('installing cache: ' + CACHE_NAME)
-      return cache.addAll(URLS);
+      // cache: 'reload' skips the browser's HTTP cache, so a new version never
+      // stores files left over from the previous one.
+      return cache.addAll(URLS.map(function (url) { return new Request(url, { cache: 'reload' }); }));
+    }).then(function () {
+      // Safe to take over at once: pages are served from the network first, so
+      // nothing old is pinned in place.
+      return self.skipWaiting();
     })
   );
 });
 
 self.addEventListener('activate', function (e) {
   e.waitUntil(
-    caches.keys().then(function (keyList) {
-      var cacheWhitelist = keyList.filter(function (key) {
-        return key.indexOf(APP_PREFIX);
-      });
-      cacheWhitelist.push(CACHE_NAME);
-      return Promise.all(keyList.map(function (key, i) {
-        if (cacheWhitelist.indexOf(key) === -1) {
-          // thconsole.log('deleting cache: ' + keyList[i]);
-          return caches.delete(keyList[i]);
-        }
-      }));
-    })
+    caches.keys().then(function (keys) {
+      return Promise.all(keys.filter(function (key) {
+        return key.indexOf(APP_PREFIX) === 0 && key !== CACHE_NAME;
+      }).map(function (key) { return caches.delete(key); }));
+    }).then(function () { return self.clients.claim(); })
   );
 });
